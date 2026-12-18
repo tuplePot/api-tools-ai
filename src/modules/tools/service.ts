@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { status } from "elysia";
-import { check, formatErrors } from "../../utils/validate";
 import { buildCacheKey, Cache } from "../../utils/cache";
 import { RunModel } from "../../utils/db";
 import {
@@ -9,6 +8,7 @@ import {
 	getModelId,
 	streamText,
 } from "../../utils/llm";
+import { check, formatErrors } from "../../utils/validate";
 import type { ToolsModel } from "./model";
 import { Registry } from "./registry";
 
@@ -119,18 +119,34 @@ export abstract class Tools {
 				}
 			} else {
 				const userMessage = skill.render(input);
-				const result = await generateObject({
-					tier: frontmatter.tier,
-					schema: skill.output,
-					system: systemPrompt,
-					prompt: userMessage,
-				});
-				if (!check(skill.output, result.object)) {
-					throw new Error("Model output does not match schema");
+				// One retry on malformed output (bad JSON / schema mismatch):
+				// JSON mode occasionally truncates or drifts, and a second sample
+				// is far cheaper than failing the caller's whole batch. Provider
+				// errors (429/5xx) are already retried with backoff by the SDK.
+				for (let attempt = 1; ; attempt++) {
+					try {
+						const result = await generateObject({
+							tier: frontmatter.tier,
+							schema: skill.output,
+							system: systemPrompt,
+							prompt: userMessage,
+							maxTokens: frontmatter.maxOutputTokens,
+						});
+						tokensIn += result.usage.tokensIn;
+						tokensOut += result.usage.tokensOut;
+						if (!check(skill.output, result.object)) {
+							throw new Error("Model output does not match schema");
+						}
+						object = result.object;
+						break;
+					} catch (err) {
+						const malformed =
+							err instanceof SyntaxError ||
+							(err instanceof Error &&
+								err.message === "Model output does not match schema");
+						if (!malformed || attempt >= 2) throw err;
+					}
 				}
-				object = result.object;
-				tokensIn = result.usage.tokensIn;
-				tokensOut = result.usage.tokensOut;
 			}
 		} catch (err) {
 			const latencyMs = Date.now() - startMs;

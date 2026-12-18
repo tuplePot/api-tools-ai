@@ -1,7 +1,7 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import matter from "gray-matter";
 import { t } from "elysia";
+import matter from "gray-matter";
 import { check, formatErrors } from "../src/utils/validate";
 
 const ROOT = path.resolve(process.cwd());
@@ -19,6 +19,8 @@ const FrontmatterSchema = t.Object({
 	maxInputChars: t.Number(),
 	outputMode: t.Optional(t.Union([t.Literal("object"), t.Literal("text")])),
 	chunkSize: t.Optional(t.Number()),
+	/** Output budget for object-mode tools; omitted = provider default. */
+	maxOutputTokens: t.Optional(t.Number()),
 });
 
 const entries = await readdir(SKILLS_DIR, { withFileTypes: true });
@@ -72,6 +74,7 @@ export type SkillFrontmatter = {
   maxInputChars: number;
   outputMode?: "object" | "text";
   chunkSize?: number;
+  maxOutputTokens?: number;
 };
 
 export type GeneratedSkill = {
