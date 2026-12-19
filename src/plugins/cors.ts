@@ -1,12 +1,10 @@
 import { cors } from "@elysia/cors";
 
-
 const corsOrigin: string | undefined = process.env.CORS_ORIGIN;
-const allowedOrigins = (corsOrigin ?? '')
+const allowedOrigins = (corsOrigin ?? "")
 	.split(/[,\s]+/)
 	.map((o) => o.trim())
 	.filter(Boolean);
-
 
 // CORS — restrict to known origins. Set CORS_ORIGIN env var (comma-separated)
 // in production to include the Console deployment URL.

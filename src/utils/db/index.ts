@@ -22,6 +22,8 @@ const RunSchema = new Schema({
 	promptVersion: String,
 	tier: String,
 	model: String,
+	provider: String,
+	reasoningEffort: String,
 	tokensIn: Number,
 	tokensOut: Number,
 	latencyMs: Number,

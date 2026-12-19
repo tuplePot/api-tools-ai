@@ -30,6 +30,11 @@ export function buildCacheKey(
 	toolId: string,
 	version: string,
 	input: unknown,
+	selection: { model: string; reasoningEffort: string },
 ): string {
-	return `run:${toolId}:${version}:${createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 16)}`;
+	const hash = createHash("sha256")
+		.update(JSON.stringify(input))
+		.digest("hex")
+		.slice(0, 16);
+	return `run:${toolId}:${version}:${selection.model}:${selection.reasoningEffort}:${hash}`;
 }

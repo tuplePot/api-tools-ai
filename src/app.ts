@@ -1,6 +1,8 @@
 import { openapi } from "@elysia/openapi";
 import { Elysia } from "elysia";
+import { aiConfigAdmin } from "./modules/ai-config";
 import { authToken } from "./modules/auth/token";
+import { models } from "./modules/models";
 import { tools } from "./modules/tools";
 import { Registry } from "./modules/tools/registry";
 import { corsPlugin } from "./plugins/cors";
@@ -15,6 +17,8 @@ export function createApp() {
 		.use(openapi())
 		.get("/health", () => ({ status: "ok" }))
 		.use(authToken)
+		.use(models)
+		.use(aiConfigAdmin)
 		.use(tools)
 		.onError(({ error, code, set }) => {
 			if (code === "NOT_FOUND" || code === "VALIDATION") return;

@@ -1,6 +1,6 @@
 /**
  * Eval harness for writing.fix-sentence.
- * Usage: bun run eval [--model <model-id>] [--tier fast|smart]
+ * Usage: bun run eval [--model <model-id>] [--effort <reasoning-effort>]
  *
  * Runs all cases in fix-sentence.cases.json, scores each result,
  * and prints a summary table.
@@ -17,23 +17,23 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { t } from "elysia";
-import OpenAI from "openai";
+import { AiConfig } from "../src/modules/ai-config/service";
+import { Db } from "../src/utils/db";
+import { generateObject, resolveTarget } from "../src/utils/llm";
 
 // ── CLI args ──────────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
-const modelArg =
-	args[args.indexOf("--model") + 1] ?? process.env.LLM_MODEL_SMART ?? "glm-5.2";
-const tierArg = (args[args.indexOf("--tier") + 1] ?? "fast") as
-	| "fast"
-	| "smart";
-
-// ── Provider ──────────────────────────────────────────────────────────────────
-const client = new OpenAI({
-	apiKey: process.env.DASHSCOPE_API_KEY ?? "",
-	baseURL:
-		process.env.DASHSCOPE_BASE_URL ??
-		"https://dashscope.aliyuncs.com/compatible-mode/v1",
+const flag = (name: string) => {
+	const i = args.indexOf(name);
+	return i === -1 ? undefined : args[i + 1];
+};
+// Model + effort come from the managed catalog (Josh Vault → Settings → AI).
+await Db.connect();
+const target = resolveTarget(await AiConfig.snapshot(), {
+	model: flag("--model"),
+	reasoningEffort: flag("--effort"),
 });
+const modelArg = `${target.model.id} (effort: ${target.effort})`;
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 const outputSchema = t.Object({
@@ -136,7 +136,7 @@ const rows: Row[] = [];
 let totalTokensIn = 0,
 	totalTokensOut = 0;
 
-console.log(`\nEval: writing.fix-sentence  model=${modelArg}  tier=${tierArg}`);
+console.log(`\nEval: writing.fix-sentence  model=${modelArg}`);
 console.log(`Cases: ${cases.length}\n`);
 
 for (const c of cases) {
@@ -146,23 +146,16 @@ for (const c of cases) {
 	let note = "";
 
 	try {
-		const result = await client.chat.completions.create({
-			model: modelArg,
-			messages: [
-				{
-					role: "system",
-					content: `${systemPrompt.trim()}\n\nBalas HANYA dengan satu objek JSON valid sesuai skema berikut, tanpa teks lain:\n${JSON.stringify(outputSchema)}`,
-				},
-				{ role: "user", content: `Teks:\n${c.text}` },
-			],
-			response_format: { type: "json_object" },
+		const result = await generateObject({
+			target,
+			system: systemPrompt.trim(),
+			schema: outputSchema,
+			prompt: `Teks:\n${c.text}`,
 		});
-		const raw = JSON.parse(result.choices[0]?.message?.content ?? "{}") as {
-			suggestions: Suggestion[];
-		};
+		const raw = result.object as { suggestions?: Suggestion[] };
 		suggestions = raw.suggestions ?? [];
-		totalTokensIn += result.usage?.prompt_tokens ?? 0;
-		totalTokensOut += result.usage?.completion_tokens ?? 0;
+		totalTokensIn += result.usage.tokensIn;
+		totalTokensOut += result.usage.tokensOut;
 
 		const res = score(c.text, suggestions, c.expects);
 		verdict = res.verdict;

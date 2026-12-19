@@ -23,15 +23,23 @@ export const tools = new Elysia({ prefix: "/v1/tools" })
 	)
 	.post(
 		"/:id/run",
-		({ params, body, claims }) => {
+		({ params, body, query, claims }) => {
 			if (claims.allowedTools && !claims.allowedTools.includes(params.id)) {
 				throw status(403, "Tool not allowed");
 			}
-			return Tools.run({ toolId: params.id, input: body, userId: claims.sub });
+			return Tools.run({
+				toolId: params.id,
+				input: body,
+				userId: claims.sub,
+				model: query.model,
+				reasoningEffort: query.reasoningEffort,
+				feature: query.feature,
+			});
 		},
 		{
 			isSignIn: true,
 			body: ToolsModel.runBody,
+			query: ToolsModel.runQuery,
 			response: {
 				200: ToolsModel.runResponse,
 				404: ToolsModel.notFound,
@@ -40,7 +48,7 @@ export const tools = new Elysia({ prefix: "/v1/tools" })
 	)
 	.post(
 		"/:id/stream",
-		({ params, body, claims }) => {
+		({ params, body, query, claims }) => {
 			if (claims.allowedTools && !claims.allowedTools.includes(params.id)) {
 				throw status(403, "Tool not allowed");
 			}
@@ -48,11 +56,15 @@ export const tools = new Elysia({ prefix: "/v1/tools" })
 				toolId: params.id,
 				input: body,
 				userId: claims.sub,
+				model: query.model,
+				reasoningEffort: query.reasoningEffort,
+				feature: query.feature,
 			});
 		},
 		{
 			isSignIn: true,
 			body: ToolsModel.runBody,
+			query: ToolsModel.runQuery,
 		},
 	)
 	.onError(({ error, code }) => {

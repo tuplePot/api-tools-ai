@@ -1,14 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { status } from "elysia";
+import { APIError } from "openai";
 import { buildCacheKey, Cache } from "../../utils/cache";
 import { RunModel } from "../../utils/db";
 import {
 	generateObject,
 	generateText,
-	getModelId,
+	ModelSelectionError,
+	type RequestSelection,
+	resolveTarget,
 	streamText,
+	type Target,
 } from "../../utils/llm";
 import { check, formatErrors } from "../../utils/validate";
+import { AiConfig } from "../ai-config/service";
 import type { ToolsModel } from "./model";
 import { Registry } from "./registry";
 
@@ -35,11 +40,72 @@ function estimateMaxTokens(promptLength: number): number {
 	return Math.min(8192, Math.max(1024, Math.ceil(promptLength / 2)));
 }
 
+/** Resolves the model for this request; bad choices are 4xx, not 5xx. */
+async function selectTarget(selection: RequestSelection): Promise<Target> {
+	const snapshot = await AiConfig.snapshot();
+	try {
+		return resolveTarget(snapshot, selection);
+	} catch (err) {
+		if (err instanceof ModelSelectionError)
+			throw status(err.status, err.message);
+		throw err;
+	}
+}
+
+/** What the client asked for, echoed back so it knows what actually ran. */
+function selectionOf(target: Target) {
+	return { model: target.model.id, reasoningEffort: target.effort };
+}
+
+/** Model fields every run log shares. */
+function logFields(target: Target) {
+	return {
+		model: target.model.id,
+		provider: target.model.provider,
+		reasoningEffort: target.effort,
+	};
+}
+
+/**
+ * Maps a provider failure to a response the client can act on: quota/auth
+ * problems and rate limits point the user at switching models instead of
+ * blaming the prompt.
+ */
+function providerFailure(err: unknown, target: Target) {
+	const name = target.model.name;
+	if (err instanceof APIError && err.status !== undefined) {
+		if (err.status === 429)
+			return status(
+				429,
+				`${name} is rate limited. Try again shortly or switch model.`,
+			);
+		if (err.status === 401 || err.status === 403 || err.status === 404)
+			return status(
+				503,
+				`${name} is unavailable right now (provider quota or access). Try another model.`,
+			);
+		if (err.status === 400)
+			return status(
+				502,
+				`${name} rejected the request. Try another model or reasoning level.`,
+			);
+		if (err.status >= 500)
+			return status(
+				502,
+				`${name} failed on the provider side. Try again or switch model.`,
+			);
+	}
+	return status(502, "Model output invalid — check prompt");
+}
+
 export abstract class Tools {
 	static async run({
 		toolId,
 		input,
 		userId,
+		model,
+		reasoningEffort,
+		feature,
 	}: ToolsModel["runArgs"]): Promise<ToolsModel["runResponse"]> {
 		const skill = Registry.get(toolId);
 		if (!skill)
@@ -51,11 +117,18 @@ export abstract class Tools {
 		}
 
 		const { frontmatter, systemPrompt } = skill;
-		const cacheKey = buildCacheKey(toolId, frontmatter.version, input);
+		const target = await selectTarget({ model, reasoningEffort, feature });
+		const selection = selectionOf(target);
+		// Model + effort are part of the key: a cached answer from one model
+		// must never be served for a request that picked another.
+		const cacheKey = buildCacheKey(
+			toolId,
+			frontmatter.version,
+			input,
+			selection,
+		);
 		const startMs = Date.now();
-
 		const runId = randomUUID();
-		const modelId = getModelId(frontmatter.tier);
 
 		const hit = await Cache.get(cacheKey);
 		if (hit !== null) {
@@ -66,12 +139,19 @@ export abstract class Tools {
 				userId,
 				promptVersion: frontmatter.version,
 				tier: frontmatter.tier,
-				model: modelId,
+				...logFields(target),
 				latencyMs,
 				cached: true,
 				status: "ok",
 			}).catch(() => {});
-			return { runId, toolId, output: hit, cached: true, latencyMs };
+			return {
+				runId,
+				toolId,
+				output: hit,
+				cached: true,
+				latencyMs,
+				...selection,
+			};
 		}
 
 		const inputObj = input as Record<string, unknown>;
@@ -94,7 +174,7 @@ export abstract class Tools {
 						chunks.map(async (chunk) => {
 							const msg = skill.render({ ...inputObj, text: chunk });
 							const r = await generateText({
-								tier: frontmatter.tier,
+								target,
 								system: systemPrompt,
 								prompt: msg,
 								maxTokens: estimateMaxTokens(msg.length),
@@ -108,7 +188,7 @@ export abstract class Tools {
 				} else {
 					const userMessage = skill.render(input);
 					const result = await generateText({
-						tier: frontmatter.tier,
+						target,
 						system: systemPrompt,
 						prompt: userMessage,
 						maxTokens: estimateMaxTokens(userMessage.length),
@@ -126,7 +206,7 @@ export abstract class Tools {
 				for (let attempt = 1; ; attempt++) {
 					try {
 						const result = await generateObject({
-							tier: frontmatter.tier,
+							target,
 							schema: skill.output,
 							system: systemPrompt,
 							prompt: userMessage,
@@ -156,13 +236,13 @@ export abstract class Tools {
 				userId,
 				promptVersion: frontmatter.version,
 				tier: frontmatter.tier,
-				model: modelId,
+				...logFields(target),
 				latencyMs,
 				cached: false,
 				status: "error",
 				error: String(err),
 			}).catch(() => {});
-			throw status(502, "Model output invalid — check prompt");
+			throw providerFailure(err, target);
 		}
 
 		const output = skill.refine ? skill.refine(object, input) : object;
@@ -178,7 +258,7 @@ export abstract class Tools {
 			userId,
 			promptVersion: frontmatter.version,
 			tier: frontmatter.tier,
-			model: modelId,
+			...logFields(target),
 			tokensIn,
 			tokensOut,
 			latencyMs,
@@ -186,10 +266,17 @@ export abstract class Tools {
 			status: "ok",
 		}).catch(() => {});
 
-		return { runId, toolId, output, cached: false, latencyMs };
+		return { runId, toolId, output, cached: false, latencyMs, ...selection };
 	}
 
-	static stream({ toolId, input, userId }: ToolsModel["runArgs"]): Response {
+	static async stream({
+		toolId,
+		input,
+		userId,
+		model,
+		reasoningEffort,
+		feature,
+	}: ToolsModel["runArgs"]): Promise<Response> {
 		const skill = Registry.get(toolId);
 		if (!skill)
 			throw status(404, "Tool not found" satisfies ToolsModel["notFound"]);
@@ -204,10 +291,15 @@ export abstract class Tools {
 		}
 
 		const { frontmatter, systemPrompt } = skill;
+		const target = await selectTarget({ model, reasoningEffort, feature });
 		const inputObj = input as Record<string, unknown>;
 		const runId = randomUUID();
-		const modelId = getModelId(frontmatter.tier);
 		const startMs = Date.now();
+		const headers = {
+			"Content-Type": "text/plain; charset=utf-8",
+			"X-AI-Model": target.model.id,
+			"X-AI-Reasoning-Effort": target.effort,
+		};
 
 		const textField = inputObj.text as string | undefined;
 		// Use maxInputChars as chunk boundary for streaming (chunkSize is for parallel /run).
@@ -221,18 +313,27 @@ export abstract class Tools {
 		// ── Simple path (no chunking): stream the single completion ──────────────
 		if (!chunks) {
 			const userMessage = skill.render(input);
+			// Open the provider stream before responding, so a rejected request
+			// (quota, rate limit, bad params) becomes a real HTTP error instead of
+			// an empty 200 body.
+			let stream: Awaited<ReturnType<typeof streamText>>;
+			try {
+				stream = await streamText({
+					target,
+					system: systemPrompt,
+					prompt: userMessage,
+					maxTokens: estimateMaxTokens(userMessage.length),
+				});
+			} catch (err) {
+				console.error("[Stream] open failed:", err);
+				throw providerFailure(err, target);
+			}
 			const encoder = new TextEncoder();
 			const body = new ReadableStream({
 				async start(controller) {
 					let tokensIn = 0,
 						tokensOut = 0;
 					try {
-						const stream = await streamText({
-							tier: frontmatter.tier,
-							system: systemPrompt,
-							prompt: userMessage,
-							maxTokens: estimateMaxTokens(userMessage.length),
-						});
 						for await (const part of stream) {
 							const delta = part.choices[0]?.delta?.content;
 							if (delta) controller.enqueue(encoder.encode(delta));
@@ -253,7 +354,7 @@ export abstract class Tools {
 							userId,
 							promptVersion: frontmatter.version,
 							tier: frontmatter.tier,
-							model: modelId,
+							...logFields(target),
 							tokensIn,
 							tokensOut,
 							latencyMs: Date.now() - startMs,
@@ -263,9 +364,7 @@ export abstract class Tools {
 					}
 				},
 			});
-			return new Response(body, {
-				headers: { "Content-Type": "text/plain; charset=utf-8" },
-			});
+			return new Response(body, { headers });
 		}
 
 		// ── Chunked path (text > maxInputChars): manual ReadableStream ────────────
@@ -293,7 +392,7 @@ export abstract class Tools {
 						if (i > 0 && !safeEnqueue(encoder.encode("\n\n"))) break;
 						const msg = skill.render({ ...inputObj, text: chunks[i] });
 						const stream = await streamText({
-							tier: frontmatter.tier,
+							target,
 							system: systemPrompt,
 							prompt: msg,
 							maxTokens: estimateMaxTokens(msg.length),
@@ -329,7 +428,7 @@ export abstract class Tools {
 						userId,
 						promptVersion: frontmatter.version,
 						tier: frontmatter.tier,
-						model: modelId,
+						...logFields(target),
 						tokensIn,
 						tokensOut,
 						latencyMs: Date.now() - startMs,
@@ -339,8 +438,6 @@ export abstract class Tools {
 				}
 			},
 		});
-		return new Response(body, {
-			headers: { "Content-Type": "text/plain; charset=utf-8" },
-		});
+		return new Response(body, { headers });
 	}
 }

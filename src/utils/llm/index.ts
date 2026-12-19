@@ -1,24 +1,26 @@
-import OpenAI from "openai";
+import type OpenAI from "openai";
 import type { ChatCompletionChunk } from "openai/resources/chat/completions";
 import type { Stream } from "openai/streaming";
+import { outputBudget, reasoningParams, type Target } from "./models";
+import { clientFor } from "./providers";
 
-const client = new OpenAI({
-	apiKey: process.env.DASHSCOPE_API_KEY ?? "",
-	baseURL:
-		process.env.DASHSCOPE_BASE_URL ??
-		"https://dashscope.aliyuncs.com/compatible-mode/v1",
-});
-
-const MODELS = {
-	fast: process.env.LLM_MODEL_FAST ?? process.env.LLM_MODEL_SMART ?? "glm-5.2",
-	smart: process.env.LLM_MODEL_SMART ?? "glm-5.2",
-} as const;
-
-export type Tier = keyof typeof MODELS;
-
-export function getModelId(tier: Tier): string {
-	return MODELS[tier];
-}
+export {
+	type AiConfigSnapshot,
+	availableModels,
+	findModel,
+	type ModelDef,
+	ModelSelectionError,
+	publicCatalog,
+	type RequestSelection,
+	resolveTarget,
+	type Selection,
+	type Target,
+} from "./models";
+export {
+	isReasoningEffort,
+	REASONING_EFFORTS,
+	type ReasoningEffort,
+} from "./reasoning";
 
 export interface Usage {
 	tokensIn: number;
@@ -33,33 +35,40 @@ function usageFrom(u: OpenAI.CompletionUsage | undefined): Usage {
 }
 
 interface TextArgs {
-	tier: Tier;
+	/** Resolved model + reasoning effort (see `resolveTarget`). */
+	target: Target;
 	system: string;
 	prompt: string;
+	/** Budget for the answer itself; reasoning headroom is added on top. */
 	maxTokens?: number;
 }
 
 /**
- * DashScope/GLM-specific: disable the model's "thinking" phase.
- * glm-5.2 is a reasoning model — with thinking on it spends the whole
- * output budget on reasoning_content, leaving message.content empty
- * (finish_reason "length"). Our tools are deterministic transforms, so
- * we turn it off for correct, fast, cheaper output.
+ * The parts of a request every helper shares: provider model name, output
+ * budget, and the reasoning params for the chosen effort. Model-specific
+ * knowledge stays in the registry (`models.ts`).
  */
-const DASHSCOPE_EXTRA = { enable_thinking: false };
+function baseParams({ target, maxTokens }: TextArgs) {
+	return {
+		model: target.model.providerModel,
+		max_tokens: outputBudget(target, maxTokens),
+		...reasoningParams(target),
+	};
+}
 
-/** Free-form text completion (replaces AI SDK generateText). */
+/** Free-form text completion. */
 export async function generateText(
 	args: TextArgs,
 ): Promise<{ text: string; usage: Usage }> {
-	const res = await client.chat.completions.create({
-		model: getModelId(args.tier),
+	const res = await clientFor(
+		args.target.model.provider,
+		args.target.apiKey,
+	).chat.completions.create({
+		...baseParams(args),
 		messages: [
 			{ role: "system", content: args.system },
 			{ role: "user", content: args.prompt },
 		],
-		max_tokens: args.maxTokens,
-		...DASHSCOPE_EXTRA,
 	} as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming);
 	return {
 		text: res.choices[0]?.message?.content ?? "",
@@ -68,7 +77,7 @@ export async function generateText(
 }
 
 /**
- * Structured JSON completion (replaces AI SDK generateObject).
+ * Structured JSON completion.
  * Uses OpenAI-compatible JSON mode; the schema is embedded in the prompt.
  * The caller is responsible for validating the parsed object against its schema.
  */
@@ -76,39 +85,38 @@ export async function generateObject(
 	args: TextArgs & { schema: unknown },
 ): Promise<{ object: unknown; usage: Usage }> {
 	const system = `${args.system}\n\nBalas HANYA dengan satu objek JSON valid yang sesuai skema berikut. Jangan sertakan teks lain, penjelasan, atau blok markdown.\n\nSkema JSON:\n${JSON.stringify(args.schema)}`;
-	const res = await client.chat.completions.create({
-		model: getModelId(args.tier),
+	const res = await clientFor(
+		args.target.model.provider,
+		args.target.apiKey,
+	).chat.completions.create({
+		...baseParams(args),
 		messages: [
 			{ role: "system", content: system },
 			{ role: "user", content: args.prompt },
 		],
 		response_format: { type: "json_object" },
-		max_tokens: args.maxTokens,
-		...DASHSCOPE_EXTRA,
 	} as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming);
 	const content = res.choices[0]?.message?.content ?? "";
 	return { object: JSON.parse(content), usage: usageFrom(res.usage) };
 }
 
 /**
- * Streaming text completion (replaces AI SDK streamText).
- * Returns the raw OpenAI stream; the final chunk carries usage
- * because stream_options.include_usage is enabled.
+ * Streaming text completion. Returns the raw OpenAI stream; the final chunk
+ * carries usage because stream_options.include_usage is enabled.
  */
 export function streamText(
 	args: TextArgs,
 ): Promise<Stream<ChatCompletionChunk>> {
-	return client.chat.completions.create({
-		model: getModelId(args.tier),
+	return clientFor(
+		args.target.model.provider,
+		args.target.apiKey,
+	).chat.completions.create({
+		...baseParams(args),
 		messages: [
 			{ role: "system", content: args.system },
 			{ role: "user", content: args.prompt },
 		],
-		max_tokens: args.maxTokens,
 		stream: true,
 		stream_options: { include_usage: true },
-		...DASHSCOPE_EXTRA,
 	} as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming);
 }
-
-export { client as llm };
