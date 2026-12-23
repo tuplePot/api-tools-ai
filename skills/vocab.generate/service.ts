@@ -15,6 +15,8 @@ export interface VocabCard {
 	lemma: string | null;
 	partOfSpeech: string | null;
 	definition: string;
+	/** The definition in Indonesian. */
+	definitionTranslation: string | null;
 	translation: string | null;
 	pronunciation: string | null;
 	examples: { sentence: string; translation: string | null }[];
@@ -111,6 +113,7 @@ function toCard(term: string, raw: RawEntry): VocabCard | null {
 		lemma: clean(raw.lemma, 120),
 		partOfSpeech: clean(raw.partOfSpeech, 40)?.toLowerCase() ?? null,
 		definition,
+		definitionTranslation: clean(raw.definitionTranslation, 400),
 		translation: clean(raw.translation, 200),
 		pronunciation: cleanIpa(raw.pronunciation),
 		examples,

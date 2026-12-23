@@ -29,6 +29,8 @@ export const output = t.Object({
 			lemma: nullableString,
 			partOfSpeech: nullableString,
 			definition: nullableString,
+			/** The definition in Indonesian. */
+			definitionTranslation: nullableString,
 			translation: nullableString,
 			pronunciation: nullableString,
 			examples: t.Optional(

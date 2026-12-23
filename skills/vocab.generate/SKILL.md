@@ -1,7 +1,7 @@
 ---
 id: vocab.generate
 name: Vocabulary Builder
-description: Generates learner-ready vocabulary cards (definition, Indonesian translation, IPA, examples, synonyms, CEFR level, collocations) for a batch of English words or phrases.
+description: Generates learner-ready vocabulary cards (definition in English and Indonesian, Indonesian translation, IPA, examples, synonyms, CEFR level, collocations) for a batch of English words or phrases.
 tier: smart
 mode: sync
 version: v1
@@ -18,6 +18,7 @@ Field rules:
 - `lemma`: dictionary base form ("running" → "run", "took for granted" → "take for granted"). Same as the term if it is already the base form.
 - `partOfSpeech`: one of noun, verb, adjective, adverb, preposition, conjunction, pronoun, determiner, interjection, phrasal verb, idiom, phrase. Pick the role used in the context sentence if one is given.
 - `definition`: clear English learner's-dictionary definition, one sentence, max ~25 words. Do not use the word itself in its definition.
+- `definitionTranslation`: the same definition written in natural Indonesian, one sentence. Always fill it whenever `definition` is filled — it explains the meaning; it is not just the short `translation`.
 - `translation`: the natural Indonesian equivalent (1–4 words or a short phrase), as an Indonesian speaker would actually say it. Not a literal word-by-word gloss.
 - `pronunciation`: IPA for General American, wrapped in slashes, e.g. "/rɪˈlʌktənt/". Use null for multi-word idioms if unsure.
 - `examples`: 2 short, natural example sentences that show the same meaning, each with its Indonesian `translation`.
